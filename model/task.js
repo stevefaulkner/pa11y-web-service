@@ -1,0 +1,342 @@
+// This file is part of Pa11y Webservice.
+//
+// Pa11y Webservice is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Pa11y Webservice is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Pa11y Webservice.  If not, see <http://www.gnu.org/licenses/>.
+
+/* eslint no-underscore-dangle: 'off' */
+/* eslint new-cap: 'off' */
+'use strict';
+
+const {grey} = require('kleur');
+const {ObjectID} = require('mongodb');
+const pa11y = require('pa11y');
+
+module.exports = function(app, callback) {
+	app.db.collection('tasks', async (errors, collection) => {
+		await collection.createIndex({
+			name: 1,
+			url: 1,
+			standard: 1
+		});
+		const model = {
+
+			collection,
+
+			create(newTask) {
+				newTask.headers = model.sanitizeHeaderInput(newTask.headers);
+
+				return model.collection.insertOne(newTask)
+					.then(result => {
+						return model.prepareForOutput(result.ops[0]);
+					})
+					.catch(error => {
+						console.error('model:task:create failed');
+						console.error(error.message);
+					});
+			},
+
+			getAll() {
+				return collection
+					.find()
+					.sort({
+						name: 1,
+						standard: 1,
+						url: 1
+					})
+					.toArray()
+					.then(tasks => {
+						return tasks.map(model.prepareForOutput);
+					})
+					.catch(error => {
+						console.error('model:task:getAll failed');
+						console.error(error.message);
+					});
+			},
+
+			getById(id) {
+				try {
+					id = new ObjectID(id);
+				} catch (error) {
+					console.error('ObjectID generation failed.', error.message);
+					return null;
+				}
+
+				return collection.findOne({_id: ObjectID(id)})
+					.then(task => {
+						return model.prepareForOutput(task);
+					})
+					.catch(error => {
+						console.error(`model:task:getById failed, with id: ${id}`);
+						console.error(error.message);
+						return null;
+					});
+			},
+
+			editById(id, edits) {
+				const idString = id;
+				try {
+					id = new ObjectID(id);
+				} catch (error) {
+					console.error('ObjectID generation failed.', error.message);
+					return null;
+				}
+				const now = Date.now();
+				const taskEdits = {
+					name: edits.name,
+					timeout: parseInt(edits.timeout, 10),
+					wait: parseInt(edits.wait, 10),
+					actions: edits.actions,
+					username: edits.username,
+					password: edits.password
+				};
+				if (edits.runners) {
+					taskEdits.runners = edits.runners;
+				}
+				if (edits.ibmPolicy) {
+					taskEdits.ibmPolicy = edits.ibmPolicy;
+				}
+				if (edits.suppressions) {
+					taskEdits.suppressions = edits.suppressions;
+				}
+				if (edits.repositoryUrl !== undefined) {
+					taskEdits.repositoryUrl = edits.repositoryUrl;
+				}
+				if (edits.ignore) {
+					taskEdits.ignore = edits.ignore;
+				}
+				if (edits.hideElements) {
+					taskEdits.hideElements = edits.hideElements;
+				}
+				if (edits.headers) {
+					taskEdits.headers = model.sanitizeHeaderInput(edits.headers);
+				}
+
+				return collection.updateOne({_id: ObjectID(id)}, {$set: taskEdits})
+					.then(updateCount => {
+						if (updateCount < 1) {
+							return 0;
+						}
+						const annotation = {
+							type: 'edit',
+							date: now,
+							comment: edits.comment || 'Edited task'
+						};
+						return model.addAnnotationById(idString, annotation)
+							.then(() => {
+								return updateCount;
+							});
+					})
+					.catch(error => {
+						console.error(`model:task:editById failed, with id: ${id}`);
+						console.error(error.message);
+						return null;
+					});
+			},
+
+			addAnnotationById(id, annotation) {
+				return model.getById(id)
+					.then(task => {
+						if (!task) {
+							return 0;
+						}
+						if (Array.isArray(task.annotations)) {
+							return model.collection.updateMany(
+								{_id: ObjectID(id)},
+								{$push: {annotations: annotation}}
+							);
+						}
+						return model.collection.updateMany(
+							{_id: ObjectID(id)},
+							{$set: {annotations: [annotation]}}
+						);
+					})
+					.catch(error => {
+						console.error(`model:task:addAnnotationById failed, with id: ${id}`);
+						console.error(error.message);
+						return null;
+					});
+			},
+
+			deleteById(id) {
+				try {
+					id = new ObjectID(id);
+				} catch (error) {
+					console.error('ObjectID generation failed.', error.message);
+					return null;
+				}
+				return collection.deleteOne({_id: ObjectID(id)})
+					.then(result => {
+						return result ? result.deletedCount : null;
+					})
+					.catch(error => {
+						console.error(`model:task:deleteById failed, with id: ${id}`);
+						console.error(error.message);
+						return null;
+					});
+			},
+
+			// A suppression matches an issue by rule code and selector, and by
+			// runner when one is recorded. Selectors are how Pa11y identifies a
+			// specific element, so a suppression stops applying if the page
+			// changes enough for the selector to move, which is deliberate: a
+			// genuine false positive on one element should not silently hide a
+			// real problem on another.
+			applySuppressions(issues, suppressions) {
+				if (!Array.isArray(suppressions) || !suppressions.length) {
+					return issues;
+				}
+				return issues.filter(issue => !suppressions.some(suppression =>
+					suppression.code === issue.code &&
+					suppression.selector === issue.selector &&
+					(!suppression.runner || suppression.runner === issue.runner)));
+			},
+
+			runById(id) {
+				return model.getById(id).then(async task => {
+					// Pa11y forwards only a fixed allowlist of options into the page,
+					// so pa11y-runner-ibm reads its guideline from `rules` behind a
+					// `policy:` prefix. Task configuration is translated here so
+					// that the convention stays an implementation detail.
+					const rules = (task.runners.includes('ibm') && task.ibmPolicy ?
+						[`policy:${task.ibmPolicy}`] :
+						[]);
+
+					const pa11yOptions = {
+						runners: task.runners,
+						rules,
+						standard: task.standard,
+						includeWarnings: true,
+						includeNotices: true,
+						timeout: (task.timeout || 30000),
+						wait: (task.wait || 0),
+						ignore: task.ignore,
+						actions: task.actions || [],
+						chromeLaunchConfig: app.config.chromeLaunchConfig || {},
+						headers: task.headers || {},
+						log: {
+							debug: model.pa11yLog(task.id),
+							error: model.pa11yLog(task.id),
+							info: model.pa11yLog(task.id),
+							log: model.pa11yLog(task.id)
+						}
+					};
+
+					// eslint-disable-next-line dot-notation
+					if (task.username && task.password && !pa11yOptions.headers['Authorization']) {
+						const encodedCredentials = Buffer.from(`${task.username}:${task.password}`)
+							.toString('base64');
+
+						// eslint-disable-next-line dot-notation
+						pa11yOptions.headers['Authorization'] = `Basic ${encodedCredentials}`;
+					}
+
+					if (task.hideElements) {
+						pa11yOptions.hideElements = task.hideElements;
+					}
+					const pa11yResults = await pa11y(task.url, pa11yOptions);
+
+					// Issues the user has marked as not applicable or as false
+					// positives are dropped before the result is stored, so that
+					// counts and trend graphs reflect the suppression from the next
+					// run onwards. Existing results are left untouched.
+					pa11yResults.issues = model.applySuppressions(
+						pa11yResults.issues,
+						task.suppressions
+					);
+
+					const results = app.model.result.convertPa11y2Results(pa11yResults);
+					results.task = task.id;
+					results.ignore = task.ignore;
+					const response = await app.model.result.create(results);
+					return response;
+				})
+					.catch(error => {
+						console.error(`model:task:runById failed, with id: ${id}`);
+						console.error(error.message);
+						return null;
+					});
+			},
+
+			prepareForOutput(task) {
+				if (!task) {
+					return null;
+				}
+				const output = {
+					id: task._id.toString(),
+					name: task.name,
+					url: task.url,
+					timeout: (task.timeout ? parseInt(task.timeout, 10) : 30000),
+					wait: (task.wait ? parseInt(task.wait, 10) : 0),
+					standard: task.standard,
+					runners: (Array.isArray(task.runners) && task.runners.length ?
+						task.runners :
+						app.config.defaultRunners),
+					ibmPolicy: task.ibmPolicy || 'IBM_Accessibility',
+					suppressions: task.suppressions || [],
+					repositoryUrl: task.repositoryUrl || '',
+					ignore: task.ignore || [],
+					actions: task.actions || []
+				};
+				if (task.annotations) {
+					output.annotations = task.annotations;
+				}
+				if (task.username) {
+					output.username = task.username;
+				}
+				if (task.password) {
+					output.password = task.password;
+				}
+				if (task.hideElements) {
+					output.hideElements = task.hideElements;
+				}
+				if (task.headers) {
+					if (typeof task.headers === 'string') {
+						try {
+							output.headers = JSON.parse(task.headers);
+						} catch (error) {
+							console.error('Header input contains invalid JSON:', task.headers);
+							console.error(error.message);
+						}
+					} else {
+						output.headers = task.headers;
+					}
+				}
+				return output;
+			},
+
+			sanitizeHeaderInput(headers) {
+				if (typeof headers === 'string') {
+					try {
+						return JSON.parse(headers);
+					} catch (error) {
+						console.error('Header input contains invalid JSON:', headers);
+						console.error(error.message);
+						return null;
+					}
+				}
+				return headers;
+			},
+
+			pa11yLog(taskId) {
+				return message => {
+					const messageString = taskId ?
+						`[${taskId}]  > ${message}` :
+						`  > ${message}`;
+
+					console.log(grey(messageString));
+				};
+			}
+		};
+		callback(errors, model);
+	});
+};
